@@ -208,6 +208,28 @@ class DayPlan:
 
 
 @dataclass(frozen=True)
+class PinConflict:
+    """用户指定到某天、但无法满足的景点。"""
+
+    day_index: int
+    poi_id: int
+    poi_name: str
+    reason_code: str
+    reason: str
+
+
+# 冲突原因码 -> 面向用户的中文说明；poi-options 与 409 共用同一套口径。
+PIN_REASON_TEXT: dict[str, str] = {
+    "not_in_city": "该景点不在当前城市候选库",
+    "closed_on_date": "该景点当天闭馆",
+    "outside_daily_window": "开放时间与每日出行时间窗不重叠",
+    "too_long_for_window": "游玩时长超过每日可用时间",
+    "does_not_fit_day": "叠加用餐时间后当天放不下",
+    "no_room": "与当天其他景点争时间、步行或名额失败",
+}
+
+
+@dataclass(frozen=True)
 class TripPlan:
     """整趟多日行程。
 
@@ -225,6 +247,8 @@ class TripPlan:
     # 天气是否**已知**。当前尚未接入天气服务，API 层应传 False，
     # 表示方案没有按天气优化，不能声称已考虑天气。
     weather_known: bool = False
+    # 指定景点无法满足时的逐项原因；非空时调用方应拒绝保存版本。
+    pin_conflicts: tuple[PinConflict, ...] = ()
 
     @property
     def over_budget(self) -> bool:

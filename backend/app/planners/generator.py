@@ -97,6 +97,48 @@ def _fit_visit(
     return start, end_time, window
 
 
+def day_fit_reason(
+    candidate: PlanningCandidate,
+    travel_date: date,
+    preferences: PlanningPreferences,
+) -> str | None:
+    """判断候选能否单独放进这一天；返回冲突码或 None。
+
+    与 :func:`generate_day_plan` 使用同一套 ``_fit_visit``（开放窗口 +
+    用餐顺延 + 每日时间窗），因此 ``poi-options`` 的置灰结果与真正排程一致。
+    这里只做“空天试放”，不考虑与当天其他景点的路线和步行累计。
+    """
+    if is_closed_on(candidate, travel_date):
+        return "closed_on_date"
+
+    window = visit_window(candidate, travel_date)
+    if window.known:
+        if (
+            window.close_time is not None
+            and window.close_time <= preferences.daily_start
+        ):
+            return "outside_daily_window"
+        if (
+            window.open_time is not None
+            and window.open_time >= preferences.daily_end
+        ):
+            return "outside_daily_window"
+
+    available_minutes = (
+        datetime.combine(travel_date, preferences.daily_end)
+        - datetime.combine(travel_date, preferences.daily_start)
+    ).total_seconds() / 60
+    if candidate.visit_minutes > available_minutes:
+        return "too_long_for_window"
+
+    start = datetime.combine(travel_date, preferences.daily_start)
+    end = datetime.combine(travel_date, preferences.daily_end)
+    meals = _meal_blocks(travel_date, start, end)
+    if _fit_visit(travel_date, candidate, start, end, meals) is None:
+        return "does_not_fit_day"
+    return None
+
+
 def generate_day_plan(
     travel_date: date,
     candidates: list[PlanningCandidate],
@@ -107,6 +149,9 @@ def generate_day_plan(
     route_provider: RouteProvider | None = None,
     city: str | None = None,
     transport_preference: str = "auto",
+    pinned_poi_ids: set[int] | None = None,
+    preferred_poi_ids: set[int] | None = None,
+    stability_bonus: float = 0.0,
 ) -> DayPlan:
     """按评分顺序把候选排进一天的时间表。
 
@@ -121,6 +166,26 @@ def generate_day_plan(
         suitability = weather.suitable
 
     ranked = rank_candidates(candidates, preferences, suitability)
+    pinned = pinned_poi_ids or set()
+    preferred = preferred_poi_ids or set()
+    if pinned or preferred or stability_bonus:
+        # 指定景点优先；其余按分数排序，同分时保持 rank_candidates 的原始顺序。
+        indexed = list(enumerate(ranked))
+        indexed.sort(
+            key=lambda pair: (
+                0 if pair[1].candidate.poi_id in pinned else 1,
+                -(
+                    pair[1].total_score
+                    + (
+                        stability_bonus
+                        if pair[1].candidate.poi_id in preferred
+                        else 0.0
+                    )
+                ),
+                pair[0],
+            )
+        )
+        ranked = [scored for _, scored in indexed]
     current = datetime.combine(travel_date, preferences.daily_start)
     day_end = datetime.combine(travel_date, preferences.daily_end)
     meals = _meal_blocks(travel_date, current, day_end)

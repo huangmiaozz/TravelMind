@@ -1,6 +1,6 @@
 # TravelMind API Contract v0.3
 
-> 目标契约，2026-10-30 冻结；2026-11-26 补充当前已落地的费用三态、版本历史和餐食/住宿选择接口。当前运行代码已实现持久化、路线/天气、门票人数计价与三态费用、版本历史 UI 和选择保存；规范拆表（PlanDay/Item/Leg/Cost）仍未完成。本文件仍是接口/字段目标，当前真实状态与下一步见 [`HANDOFF.md`](./HANDOFF.md)。
+> 目标契约，2026-10-30 冻结；2026-11-26 补充费用三态、版本历史和餐食/住宿选择接口；2026-12-05 补充指定/排除景点、poi-options、PUT selections 原子重算和静态图 512px 投影。当前运行代码已实现持久化、路线/天气、门票人数计价与三态费用、版本历史 UI、选择保存和带约束重生成；规范拆表（PlanDay/Item/Leg/Cost）仍未完成，计划仍可调整。本文件仍是接口/字段目标，当前真实状态与下一步见 [`HANDOFF.md`](./HANDOFF.md)。
 >
 > 范围：单一目的地城市（首版验收：福州、北京；上海为可选扩展）、多日、保存版本；**不做导航、交互地图、跨城交通、订票或 AI**。
 >
@@ -54,7 +54,10 @@
   "meal_budget_per_person_day": 120,
   "hotel_budget_per_room_night": 450,
   "rooms": 1,
-  "nights": 2
+  "nights": 2,
+  "pinned_by_day": { "1": [102] },
+  "excluded_poi_ids": [105],
+  "base_plan_id": 101
 }
 ```
 
@@ -74,6 +77,9 @@
 | `hotel_budget_per_room_night` | number 或 null | 用户覆盖的住宿预算；null 用城市参考值 |
 | `rooms` | int 或 null | 默认 `ceil((adults + children) / 2)` |
 | `nights` | int 或 null | 默认 `max(0, days - 1)`；不得为负 |
+| `pinned_by_day` | `{day_index: [poi_id]}` | 1 基天数 → 当天必须包含的景点；同一天数量 ≤ `max_daily_items` |
+| `excluded_poi_ids` | int[] | 不参与的景点；不能与任何 pin 重叠 |
+| `base_plan_id` | int 或 null | 调整所基于的版本；必须属于当前 trip，且 `start_date`/`days` 一致 |
 
 规则：
 
@@ -81,6 +87,34 @@
 - `max_walk_km` 是硬约束：按真实步行路线累计；路线未知时不能声称已满足。
 - 兴趣、节奏、交通偏好只影响排序和评分，不能抵消硬约束违规。
 - `Trip` 只保存目的地容器；日期、人数、预算和偏好属于 `PlanVersion`，因此改条件只影响新版本。
+
+### 2.1 指定景点约束（pinned_by_day）
+
+- 指定是**用户强加的硬约束**：景点必须进入指定日期；仍要经过开放时间、每日时间窗、用餐顺延、步行上限、每日条目上限校验。
+- 同一天的指定景点按模型评分顺序逐个贪心尝试，**不做全排列回溯**；放不下即报冲突。
+- 未来日期的指定景点不会参与更早日期，避免被提前排掉。
+- 被排除的景点不进入候选，也不出现在结果中。
+- 指定或排除存在时，`base_plan_id` 用于“稳定偏好”：上一版就在同一天的景点获得 `+0.04` 评分奖励；条件（`start_date`、`days`）不一致时返回 409。
+- 指定景点无法满足时返回 **409**，**不保存版本**，旧版本保持不变：
+
+```json
+{
+  "detail": {
+    "message": "有 1 个指定景点无法满足，未生成新版本",
+    "conflicts": [
+      {
+        "day_index": 1,
+        "poi_id": 102,
+        "poi_name": "示例景点",
+        "reason_code": "closed_on_date",
+        "reason": "该景点当天闭馆"
+      }
+    ]
+  }
+}
+```
+
+`reason_code`：`not_in_city`（不在城市候选库）、`closed_on_date`（当天闭馆）、`outside_daily_window`（开放窗口与每日时间窗不相交）、`too_long_for_window`（游玩时长超过时间窗）、`does_not_fit_day`（叠加用餐顺延后放不下）、`no_room`（与同日其他景点争时间/步行/名额失败）。
 
 ## 3. 规划响应
 
@@ -231,6 +265,7 @@
 - `days[].map.status=failed` 时 `image_url=null`，用条目列表展示顺序，不阻塞方案。
 - 生成方案即保存为 `PlanVersion`（首版不做未保存预览）；旧版本不因重新生成而改变。
 - `data_snapshot` 用于复现旧版本；至少包含 POI 数据时间、天气和路线来源版本。
+- 完整方案响应还包含 `request_snapshot`（生成或调整该版本时的请求条件快照），前端应用“调整行程”时以它为条件基底。
 
 ## 4. 规则与降级
 
@@ -241,10 +276,11 @@
 3. 每日最大步行距离：按当天所有步行路线距离之和计算；超过则不排入该候选。
 4. 同一景点不跨日重复；每日条目不超过 `max_daily_items`。
 5. 违反硬约束不得用兴趣、天气或预算评分补偿。
+6. 用户指定的景点（`pinned_by_day`）是硬性包含约束：无法放入指定日期时返回 409，不得静默跳过、改到其他天或用评分补偿。
 
 ### 4.2 路线失败
 
-- 先重试；仍失败时 `route.status=failed`，`distance_m` / `duration_s` 为 null。
+- 目标：先重试；当前实现**未做自动重试**，请求超时/失败直接标 `status=failed`；重试列为后续回归目标。失败时 `distance_m` / `duration_s` 为 null。
 - 不得用直线距离冒充真实路线，也不得在 `walk_km` 未知时声称步行约束通过。
 - 如为保证排程使用保守回退耗时，必须写 `fallback_duration_s`、`is_estimate=true`，并在 `notes` 说明。
 - 路线失败不导致整趟 500；该天可以 `partial`，或整趟 `empty`。
@@ -310,11 +346,45 @@ POST /api/v1/trips
 | POST | `/api/v1/trips/{trip_id}/plans` | 按请求生成并保存新版本 |
 | GET | `/api/v1/trips/{trip_id}/plans` | 版本列表/摘要 |
 | GET | `/api/v1/plans/{plan_id}` | 完整方案 |
+| GET | `/api/v1/plans/{plan_id}/days/{day_index}/poi-options` | 按天可调整景点（含确定性冲突状态，不调高德） |
 | DELETE | `/api/v1/plans/{plan_id}` | 删除某版本 |
 | GET | `/api/v1/plans/{plan_id}/selections` | 读取该版本的餐厅/住宿选择 |
 | PUT | `/api/v1/plans/{plan_id}/selections` | 保存该版本的餐厅/住宿选择 |
 | POST | `/api/v1/plans/{plan_id}/costs/recalculate` | 按已选餐厅/酒店重算并保存费用 |
 | GET | `/api/v1/plans/{plan_id}/days/{day_index}/map` | 当天的静态顺序地图 PNG |
+
+按天可调整景点响应：
+
+```json
+{
+  "day_index": 1,
+  "date": "2026-12-05",
+  "daily_start": "09:00",
+  "daily_end": "20:00",
+  "max_daily_items": 3,
+  "items": [
+    {
+      "poi_id": 101,
+      "name": "示例景点",
+      "category": "historical",
+      "visit_minutes": 120,
+      "ticket_price": 0,
+      "ticket_status": "confirmed",
+      "current_day": 1,
+      "pinned_day": null,
+      "excluded": false,
+      "selectable": true,
+      "status": "in_plan",
+      "reason_code": null,
+      "reason": null
+    }
+  ]
+}
+```
+
+- `status`：`in_plan`（本日已有）、`available`（可加入）、`closed`（确定性冲突，不可选）、`excluded`（已排除，可恢复）。
+- `closed` 使用与排程一致的 `day_fit_reason`（闭馆/开放窗口/用餐顺延/时间窗），不调用高德。
+- 该接口只读，不修改版本；前端把草稿叠加在 `pinned_day`/`excluded` 之上。
 
 ### 5.3 餐食、住宿与选择保存
 
@@ -361,6 +431,7 @@ PUT /api/v1/plans/101/selections
 - 选择写入 `PlanVersion.selection_json`，不修改只读的 `plan_json`；同一 Trip 的不同版本各自保存自己的选择。
 - 删除版本时选择随版本删除；未选择时返回 `{ "meals": [], "stay": null }`。
 - 选择只用于展示和后续出行参考，不做订座/订房/支付。
+- `PUT /selections` 在同一事务内保存选择并调用费用重算，**返回完整 `PlanDetail`**（不是 `PlanSelections`）；`GET /selections` 仍只返回 `meals`/`stay`。`POST /costs/recalculate` 保留为兼容和重试入口。
 - `POST /costs/recalculate` 会按已选餐厅人均价和已选酒店每晚价重算餐食/住宿费用；未选餐次按日均餐饮预算拆分，未选酒店保留原估算。重算结果写入 `selection_json.costs/totals`，读取方案时覆盖展示，不修改 `plan_json`。
 - RollingGo 酒店实时价对应的住宿状态为 `quoted`（实时报价），不是 `confirmed`；只有实际付款/订单确认才应使用 confirmed。餐饮仍按人均参考价标 estimated。重算返回 `costs.updated_at`，前端显示“已按选择更新”。
 
@@ -401,6 +472,11 @@ PUT /api/v1/plans/101/selections
 - 重点景点官方票价/开放时间可从数据文件追溯到来源 URL 和核验日期。
 - 餐饮/住宿估算按人数/房间/晚数计算；用户覆盖生效；城际交通不计入。
 - 版本历史可查看/删除；餐厅/住宿选择写入当前版本并在重新打开时恢复。
+- 指定景点进入指定日期；未来日期的指定景点不会被更早日期占用；排除景点不出现在任何一天。
+- 指定景点闭馆或放不下时返回 409 和 `reason_code`，不新增版本；旧版本仍可读取。
+- 无 `pinned_by_day`/`excluded_poi_ids` 时，规划结果与调整功能上线前一致（同分保持原候选顺序）。
+- `poi-options` 把闭馆/时间窗不可行的景点标为不可选；不调用高德。
+- `PUT /selections` 返回完整 `PlanDetail`，餐食/住宿费用已重算；`GET /selections` 结构不变。
 - 酒店实时价按入住日期/人数/房间数查询；名称不匹配、过去日期、无报价或服务失败时保持 `null`，不得挂到另一家酒店；无房型必须用 `price_status=no_availability` 明确展示。
 - 福州、北京各跑通至少一条 2–3 天行程；上海可选。
 - 重新规划生成新版本，旧版本仍可读取；`data_snapshot` 可解释。

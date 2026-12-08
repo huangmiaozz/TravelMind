@@ -24,6 +24,14 @@ venv/
 # 编辑器与系统
 .DS_Store
 Thumbs.db
+.vscode/
+.dsh-pilot/
+~$*
+*.tmp
+
+# 本地 UI 预览（未完成的临时入口，不进入仓库）
+frontend/preview.html
+frontend/src/preview/
 
 # 本地预览截图
 frontend/result.png

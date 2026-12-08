@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import GlobeScene from './components/GlobeScene.vue'
 import ChinaMapScene from './components/ChinaMapScene.vue'
-import { createPlan, createTrip, deletePlanVersion, getPlanSelections, getPlanVersion, listPlanVersions, mealAreaRestaurants, mealAreas, nearbyMeals, planMapUrl, recalculatePlanCosts, savePlanSelections, searchMealAreaRestaurants, searchNearbyMeals, searchStays, staySuggestions, type MealArea, type MealSuggestion, type PlanDetail, type PlanSelections, type PlanVersionSummary, type StaySuggestion } from './api'
+import { ApiError, createPlan, createTrip, deletePlanVersion, getPlanSelections, getPlanVersion, getPoiOptions, listPlanVersions, mealAreaRestaurants, mealAreas, nearbyMeals, planMapUrl, savePlanSelections, searchMealAreaRestaurants, searchNearbyMeals, searchStays, staySuggestions, type MealArea, type MealSuggestion, type PinConflict, type PlanDetail, type PlanRequest, type PlanSelections, type PlanVersionSummary, type PoiOption, type StaySuggestion } from './api'
 
 type DayPlan = PlanDetail['days'][number]
 type PlanItem = DayPlan['items'][number]
@@ -81,8 +81,18 @@ const mealError = ref('')
 const mealChoices = ref<Record<string, MealSuggestion>>({})
 const selectionsError = ref('')
 const costUpdating = ref(false)
-const costDirty = ref(false)
 const costError = ref('')
+const adjustDayIndex = ref<number | null>(null)
+const poiOptions = ref<PoiOption[]>([])
+const adjustLoading = ref(false)
+const adjustError = ref('')
+const adjustQuery = ref('')
+const pinDraft = ref<Record<number, number[]>>({})
+const excludeDraft = ref<number[]>([])
+const baselinePins = ref<Record<number, number[]>>({})
+const baselineExcludes = ref<number[]>([])
+const applyLoading = ref(false)
+const pinConflicts = ref<PinConflict[]>([])
 const stays = ref<StaySuggestion[]>([])
 const stayLoading = ref(false)
 const stayError = ref('')
@@ -242,6 +252,8 @@ async function generatePlan(reuseTrip: boolean) {
   }
   loading.value = true
   errorMessage.value = ''
+  cancelSelectionSave()
+  clearAdjustState()
   clearSelections()
   try {
     const city = destination.value.trim()
@@ -269,9 +281,12 @@ async function generatePlan(reuseTrip: boolean) {
       max_walk_km: 8,
     })
     await loadSelections(plan.value.plan_id)
+    resetDraftToBaseline()
     selectView('plans')
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '生成方案失败'
+    // 保持旧方案不变时，恢复它的基线，避免草稿基于已清空的状态。
+    if (plan.value) resetDraftToBaseline()
     selectView('plans')
   } finally {
     loading.value = false
@@ -310,11 +325,14 @@ function toggleVersions() {
 
 async function openVersion(version: PlanVersionSummary) {
   versionsError.value = ''
+  cancelSelectionSave()
   try {
     const loaded = await getPlanVersion(version.plan_id)
     plan.value = loaded
     tripId.value = loaded.trip_id
     await loadSelections(loaded.plan_id)
+    resetDraftToBaseline()
+    closeAdjust()
     showVersions.value = false
     selectView('plans')
   } catch (error) {
@@ -325,11 +343,13 @@ async function openVersion(version: PlanVersionSummary) {
 async function removeVersion(version: PlanVersionSummary) {
   if (!window.confirm(`删除方案 v${version.version_no}？此操作不可撤销。`)) return
   versionsError.value = ''
+  cancelSelectionSave()
   try {
     await deletePlanVersion(version.plan_id)
     if (plan.value?.plan_id === version.plan_id) {
       plan.value = null
       clearSelections()
+      clearAdjustState()
       const remaining = versions.value.filter((item) => item.plan_id !== version.plan_id)
       if (remaining.length) await openVersion(remaining[remaining.length - 1])
     }
@@ -514,7 +534,7 @@ function clearSelections() {
   mealChoices.value = {}
   selectedStay.value = null
   selectionsError.value = ''
-  costDirty.value = false
+  costUpdating.value = false
   costError.value = ''
 }
 
@@ -527,7 +547,7 @@ async function loadSelections(planId: number) {
         name: meal.name,
         address: meal.address,
         distance_m: null,
-        cost_amount: null,
+        cost_amount: meal.cost_amount,
         rating: null,
         travel_minutes: meal.travel_minutes,
         area_id: meal.area_id,
@@ -592,28 +612,298 @@ function selectionPayload(): PlanSelections {
   }
 }
 
-async function persistSelections() {
+let selectionTimer: number | null = null
+let selectionSeq = 0
+
+/** 取消挂起的保存，并使在途响应失效。 */
+function cancelSelectionSave() {
+  if (selectionTimer !== null) {
+    window.clearTimeout(selectionTimer)
+    selectionTimer = null
+  }
+  selectionSeq += 1
+  costUpdating.value = false
+}
+
+/** 选餐/选宿后防抖保存；服务端在同一事务内重算费用并返回完整方案。 */
+function scheduleSelectionSave() {
   if (!plan.value) return
-  try {
-    await savePlanSelections(plan.value.plan_id, selectionPayload())
-    selectionsError.value = ''
-  } catch (error) {
-    selectionsError.value = error instanceof Error ? error.message : '保存选择失败'
+  const targetPlanId = plan.value.plan_id
+  const targetPayload = selectionPayload()
+  if (selectionTimer !== null) window.clearTimeout(selectionTimer)
+  const seq = ++selectionSeq
+  selectionTimer = window.setTimeout(async () => {
+    selectionTimer = null
+    costUpdating.value = true
+    try {
+      const updated = await savePlanSelections(targetPlanId, targetPayload)
+      if (seq !== selectionSeq) return
+      if (plan.value?.plan_id !== targetPlanId) return
+      plan.value = updated
+      selectionsError.value = ''
+      costError.value = ''
+      if (showVersions.value) void refreshVersions()
+    } catch (error) {
+      if (seq === selectionSeq) {
+        costError.value = error instanceof Error ? error.message : '费用更新失败'
+      }
+    } finally {
+      if (seq === selectionSeq) costUpdating.value = false
+    }
+  }, 400)
+}
+
+function clonePins(pins: Record<number, number[]>): Record<number, number[]> {
+  return Object.fromEntries(
+    Object.entries(pins).map(([day, ids]) => [Number(day), [...ids]]),
+  )
+}
+
+function pinsFromSnapshot(): Record<number, number[]> {
+  const raw = plan.value?.request_snapshot?.pinned_by_day
+  if (!raw || typeof raw !== 'object') return {}
+  const result: Record<number, number[]> = {}
+  for (const [day, ids] of Object.entries(raw as Record<string, unknown>)) {
+    const dayNumber = Number(day)
+    if (
+      Number.isInteger(dayNumber) &&
+      dayNumber > 0 &&
+      Array.isArray(ids) &&
+      ids.length
+    ) {
+      result[dayNumber] = ids
+        .map(Number)
+        .filter((id) => Number.isInteger(id) && id > 0)
+    }
+  }
+  return result
+}
+
+function excludedFromSnapshot(): number[] {
+  const raw = plan.value?.request_snapshot?.excluded_poi_ids
+  if (!Array.isArray(raw)) return []
+  return raw
+    .map(Number)
+    .filter((id) => Number.isInteger(id) && id > 0)
+}
+
+/** 以当前版本快照重建基线；只在加载/切换方案或应用成功后调用。 */
+function resetDraftToBaseline() {
+  baselinePins.value = pinsFromSnapshot()
+  baselineExcludes.value = excludedFromSnapshot()
+  pinDraft.value = clonePins(baselinePins.value)
+  excludeDraft.value = [...baselineExcludes.value]
+  pinConflicts.value = []
+  adjustError.value = ''
+}
+
+function clearAdjustState() {
+  baselinePins.value = {}
+  baselineExcludes.value = []
+  pinDraft.value = {}
+  excludeDraft.value = []
+  pinConflicts.value = []
+  adjustError.value = ''
+  adjustDayIndex.value = null
+  poiOptions.value = []
+  adjustQuery.value = ''
+}
+
+function normalizePins(pins: Record<number, number[]>): string {
+  return JSON.stringify(
+    Object.keys(pins)
+      .map(Number)
+      .filter((day) => (pins[day]?.length ?? 0) > 0)
+      .sort((a, b) => a - b)
+      .map((day) => [day, [...pins[day]].sort((a, b) => a - b)]),
+  )
+}
+
+const hasDraft = computed(
+  () =>
+    normalizePins(pinDraft.value) !== normalizePins(baselinePins.value) ||
+    JSON.stringify([...excludeDraft.value].sort((a, b) => a - b)) !==
+      JSON.stringify([...baselineExcludes.value].sort((a, b) => a - b)),
+)
+
+const draftSummary = computed(() => {
+  const parts: string[] = []
+  for (const day of Object.keys(pinDraft.value)
+    .map(Number)
+    .sort((a, b) => a - b)) {
+    const ids = pinDraft.value[day] ?? []
+    if (ids.length) parts.push(`第 ${day} 天指定 ${ids.length} 个`)
+  }
+  if (excludeDraft.value.length) {
+    parts.push(`排除 ${excludeDraft.value.length} 个`)
+  }
+  return parts.join(' · ')
+})
+
+const adjustDate = computed(() => {
+  if (!plan.value || adjustDayIndex.value === null) return ''
+  return plan.value.days[adjustDayIndex.value]?.travel_date ?? ''
+})
+
+function draftPinDay(poiId: number): number | null {
+  for (const [day, ids] of Object.entries(pinDraft.value)) {
+    if (ids.includes(poiId)) return Number(day)
+  }
+  return null
+}
+
+function isDraftExcluded(poiId: number): boolean {
+  return excludeDraft.value.includes(poiId)
+}
+
+function removePin(poiId: number) {
+  for (const day of Object.keys(pinDraft.value).map(Number)) {
+    const next = pinDraft.value[day].filter((id) => id !== poiId)
+    if (next.length) pinDraft.value[day] = next
+    else delete pinDraft.value[day]
   }
 }
 
-async function refreshCosts() {
+function togglePin(poiId: number, dayIndex: number) {
+  const day = dayIndex + 1
+  const already = (pinDraft.value[day] ?? []).includes(poiId)
+  removePin(poiId)
+  if (already) return
+  pinDraft.value[day] = [...(pinDraft.value[day] ?? []), poiId]
+  excludeDraft.value = excludeDraft.value.filter((id) => id !== poiId)
+}
+
+function toggleExclude(poiId: number) {
+  if (excludeDraft.value.includes(poiId)) {
+    excludeDraft.value = excludeDraft.value.filter((id) => id !== poiId)
+    return
+  }
+  removePin(poiId)
+  excludeDraft.value = [...excludeDraft.value, poiId]
+}
+
+const adjustGroups = computed(() => {
+  if (adjustDayIndex.value === null) return []
+  const day = adjustDayIndex.value + 1
+  const query = adjustQuery.value.trim().toLowerCase()
+  const groups = [
+    { key: 'pinned', label: '已指定到本日', items: [] as PoiOption[] },
+    { key: 'in_plan', label: '本日已有', items: [] as PoiOption[] },
+    { key: 'other', label: '其他天', items: [] as PoiOption[] },
+    { key: 'available', label: '未安排', items: [] as PoiOption[] },
+    { key: 'excluded', label: '已排除', items: [] as PoiOption[] },
+    { key: 'closed', label: '不可选', items: [] as PoiOption[] },
+  ]
+  for (const option of poiOptions.value) {
+    if (query && !option.name.toLowerCase().includes(query)) continue
+    const pinned = draftPinDay(option.poi_id)
+    if (isDraftExcluded(option.poi_id)) groups[4].items.push(option)
+    else if (pinned === day) groups[0].items.push(option)
+    else if (pinned !== null) groups[2].items.push(option)
+    else if (option.status === 'in_plan') groups[1].items.push(option)
+    else if (option.status === 'closed') groups[5].items.push(option)
+    else groups[3].items.push(option)
+  }
+  return groups.filter((group) => group.items.length > 0)
+})
+
+async function openAdjust(dayIndex: number) {
   if (!plan.value) return
-  costUpdating.value = true
-  costError.value = ''
+  adjustDayIndex.value = dayIndex
+  adjustQuery.value = ''
+  adjustError.value = ''
+  pinConflicts.value = []
+  adjustLoading.value = true
+  poiOptions.value = []
   try {
-    await persistSelections()
-    plan.value = await recalculatePlanCosts(plan.value.plan_id)
-    costDirty.value = false
+    const result = await getPoiOptions(plan.value.plan_id, dayIndex + 1)
+    poiOptions.value = result.items
   } catch (error) {
-    costError.value = error instanceof Error ? error.message : '更新花费失败'
+    adjustError.value =
+      error instanceof Error ? error.message : '获取可调整景点失败'
   } finally {
-    costUpdating.value = false
+    adjustLoading.value = false
+  }
+}
+
+function closeAdjust() {
+  adjustDayIndex.value = null
+  poiOptions.value = []
+  adjustError.value = ''
+  pinConflicts.value = []
+  adjustQuery.value = ''
+}
+
+function discardAdjustments() {
+  resetDraftToBaseline()
+  closeAdjust()
+}
+
+function adjustmentPayload(): PlanRequest {
+  const snapshot = plan.value?.request_snapshot ?? {}
+  const pinned: Record<number, number[]> = {}
+  for (const [day, ids] of Object.entries(pinDraft.value)) {
+    const dayNumber = Number(day)
+    const unique = [...new Set(ids)]
+    if (dayNumber > 0 && unique.length) pinned[dayNumber] = unique
+  }
+  return {
+    city: String(snapshot.city ?? plan.value?.city ?? ''),
+    start_date: String(snapshot.start_date ?? plan.value?.start_date ?? ''),
+    days: Number(snapshot.days ?? plan.value?.days_count ?? 1),
+    adults: Number(snapshot.adults ?? 1),
+    children: Number(snapshot.children ?? 0),
+    budget_total: Number(snapshot.budget_total ?? plan.value?.budget_total ?? 0),
+    interests: (snapshot.interests as Record<string, number>) ?? {},
+    pace: Number(snapshot.pace ?? 50),
+    transport_preference: String(snapshot.transport_preference ?? 'auto'),
+    daily_start: String(snapshot.daily_start ?? '09:00'),
+    daily_end: String(snapshot.daily_end ?? '20:00'),
+    max_daily_items: Number(snapshot.max_daily_items ?? 3),
+    avoid_tight_schedule: Boolean(snapshot.avoid_tight_schedule ?? true),
+    max_walk_km:
+      snapshot.max_walk_km == null ? null : Number(snapshot.max_walk_km),
+    meal_budget_per_person_day:
+      snapshot.meal_budget_per_person_day == null
+        ? undefined
+        : Number(snapshot.meal_budget_per_person_day),
+    hotel_budget_per_room_night:
+      snapshot.hotel_budget_per_room_night == null
+        ? undefined
+        : Number(snapshot.hotel_budget_per_room_night),
+    rooms: snapshot.rooms == null ? undefined : Number(snapshot.rooms),
+    nights: snapshot.nights == null ? undefined : Number(snapshot.nights),
+    pinned_by_day: pinned,
+    excluded_poi_ids: [...excludeDraft.value],
+    base_plan_id: plan.value?.plan_id ?? null,
+  }
+}
+
+async function applyAdjustments() {
+  if (!plan.value || !hasDraft.value || applyLoading.value) return
+  cancelSelectionSave()
+  applyLoading.value = true
+  pinConflicts.value = []
+  adjustError.value = ''
+  try {
+    const updated = await createPlan(plan.value.trip_id, adjustmentPayload())
+    plan.value = updated
+    tripId.value = updated.trip_id
+    await loadSelections(updated.plan_id)
+    resetDraftToBaseline()
+    closeAdjust()
+    await refreshVersions(updated.trip_id)
+    selectView('plans')
+  } catch (error) {
+    if (error instanceof ApiError) {
+      pinConflicts.value = error.conflicts
+      adjustError.value = error.message
+    } else {
+      adjustError.value =
+        error instanceof Error ? error.message : '应用调整失败'
+    }
+  } finally {
+    applyLoading.value = false
   }
 }
 
@@ -748,9 +1038,8 @@ function chooseMeal(suggestion: MealSuggestion) {
   const key = mealChoiceKey(mealModal.value.dayIndex, mealModal.value.mealType)
   mealChoices.value[key] = suggestion
   mealModal.value = null
-  costDirty.value = true
   costError.value = ''
-  void persistSelections()
+  scheduleSelectionSave()
 }
 
 function closeMealModal() {
@@ -783,9 +1072,8 @@ async function openStays() {
 function chooseStay(suggestion: StaySuggestion) {
   if (suggestion.price_status === 'no_availability') return
   selectedStay.value = suggestion
-  costDirty.value = true
   costError.value = ''
-  void persistSelections()
+  scheduleSelectionSave()
 }
 
 async function runStaySearch() {
@@ -821,6 +1109,15 @@ function mapFailed(planId: number, dayIndex: number): boolean {
   return Boolean(mapErrors.value[`${planId}-${dayIndex}`])
 }
 
+function onKeydown(event: KeyboardEvent) {
+  if (event.key !== 'Escape') return
+  if (adjustDayIndex.value !== null) {
+    closeAdjust()
+    return
+  }
+  if (mealModal.value) closeMealModal()
+}
+
 onMounted(() => {
   // 先同步一次滚动状态：刷新时浏览器可能已恢复滚动位置
   updateScrollProgress()
@@ -834,6 +1131,7 @@ onMounted(() => {
   window.addEventListener('resize', handleResize)
   // 键盘方向键、拖动滚动条等原生滚动结束后，把位置对齐回整页
   window.addEventListener('scrollend', handleScrollEnd)
+  window.addEventListener('keydown', onKeydown)
 })
 let bodyOverflowBeforeModal = ''
 onBeforeUnmount(() => {
@@ -841,13 +1139,18 @@ onBeforeUnmount(() => {
   window.removeEventListener('wheel', onWheel)
   window.removeEventListener('resize', handleResize)
   window.removeEventListener('scrollend', handleScrollEnd)
+  window.removeEventListener('keydown', onKeydown)
+  cancelSelectionSave()
   document.body.style.overflow = bodyOverflowBeforeModal
 })
 
-// 餐厅弹窗打开时锁住背景页面滚动，关闭后恢复原来的 overflow。
-watch(mealModal, (value) => {
-  if (value) {
-    bodyOverflowBeforeModal = document.body.style.overflow
+// 餐厅/调整弹窗打开时锁住背景页面滚动，关闭后恢复原来的 overflow。
+watch([mealModal, adjustDayIndex], ([meal, adjust]) => {
+  const open = Boolean(meal) || adjust !== null
+  if (open) {
+    if (document.body.style.overflow !== 'hidden') {
+      bodyOverflowBeforeModal = document.body.style.overflow
+    }
     document.body.style.overflow = 'hidden'
   } else {
     document.body.style.overflow = bodyOverflowBeforeModal
@@ -1061,17 +1364,28 @@ watch(plannerProgress, (value) => {
             <span><em>餐饮</em>{{ formatMoney(plan.costs.meals_amount) }}<small>{{ costStatusLabel(plan.costs.meals_status) }}</small></span>
             <span><em>住宿</em>{{ formatMoney(plan.costs.lodging_amount) }}<small>{{ costStatusLabel(plan.costs.lodging_status) }}</small></span>
             <span v-if="!plan.costs.budget_complete" class="cost-warning">费用未完整：{{ plan.costs.unknown_items.join('；') }}</span>
-            <span v-if="costDirty" class="cost-warning">已选餐厅/酒店，花费待更新</span>
+            <span v-if="costUpdating" class="cost-warning">正在更新费用…</span>
             <span v-if="plan.costs.updated_at" class="cost-updated">{{ costUpdatedLabel(plan.costs.updated_at) }}</span>
             <span v-if="costError" class="cost-warning">{{ costError }}</span>
           </div>
           <div class="plan-toolbar">
             <span>{{ selectionsError || '餐厅/住宿选择会随当前版本保存；改条件只新增版本，不覆盖旧版本。' }}</span>
             <div class="plan-toolbar-actions">
-              <button type="button" class="cost-refresh" :class="{ pending: costDirty }" :disabled="costUpdating" @click="refreshCosts">{{ costUpdating ? '更新中…' : '更新花销' }}</button>
               <button type="button" @click="toggleVersions">{{ showVersions ? '收起版本' : '版本历史' }}</button>
               <button type="button" @click="openStays">住宿推荐</button>
               <button type="button" :disabled="loading" @click="regeneratePlan">重新生成</button>
+            </div>
+          </div>
+
+          <div v-if="hasDraft" class="draft-bar">
+            <div class="draft-main">
+              <strong>待应用调整</strong>
+              <span>{{ draftSummary }}</span>
+              <small>将整趟重排，未指定的天也可能变化；应用后会清空本版本餐宿选择。</small>
+            </div>
+            <div class="draft-actions">
+              <button type="button" class="primary-action draft-apply" :disabled="applyLoading" @click="applyAdjustments">{{ applyLoading ? '正在重排…' : '应用并生成新版本' }}</button>
+              <button type="button" :disabled="applyLoading" @click="discardAdjustments">放弃调整</button>
             </div>
           </div>
 
@@ -1121,6 +1435,7 @@ watch(plannerProgress, (value) => {
                 <span v-if="walkWeatherHint(day)" class="weather-walk-hint">{{ walkWeatherHint(day) }}</span>
                 <span>{{ day.walk_km !== null ? `步行 ${day.walk_km} km` : '步行距离未知' }}</span>
                 <span>{{ day.estimated_cost > 0 ? `人均门票 ${formatMoney(day.estimated_cost)}` : '门票待补全' }}</span>
+                <button type="button" class="day-adjust" @click="openAdjust(dayIndex)">调整这天</button>
               </div>
             </header>
             <div class="day-body">
@@ -1271,6 +1586,84 @@ watch(plannerProgress, (value) => {
           <p class="meal-modal-note">推荐只用于选择，不提供订座；人气只参与排序，实际路线时间决定是否进入推荐。</p>
         </div>
       </div>
+      <div v-if="adjustDayIndex !== null && plan" class="meal-backdrop adjust-backdrop">
+        <div class="meal-modal adjust-modal" role="dialog" aria-modal="true" aria-labelledby="adjust-title">
+          <header class="meal-modal-head">
+            <div class="meal-modal-title">
+              <div>
+                <p class="section-kicker">ADJUST DAY {{ dayNumber(adjustDayIndex) }}</p>
+                <h3 id="adjust-title">{{ adjustDate }} · 调整景点</h3>
+                <p class="meal-budget-hint">
+                  当前 {{ plan.days[adjustDayIndex]?.items.length ?? 0 }} 个景点 · 每天最多 {{ plan.request_snapshot?.max_daily_items ?? 3 }} 个
+                </p>
+              </div>
+            </div>
+            <button type="button" class="meal-close" @click="closeAdjust">×</button>
+          </header>
+
+          <div v-if="adjustLoading" class="meal-modal-state">正在读取可调整景点…</div>
+          <div v-else-if="adjustError && pinConflicts.length === 0" class="meal-modal-state">{{ adjustError }}</div>
+          <template v-else>
+            <ul v-if="pinConflicts.length" class="conflict-list">
+              <li v-for="conflict in pinConflicts" :key="`${conflict.day_index}-${conflict.poi_id}`">
+                第 {{ conflict.day_index }} 天「{{ conflict.poi_name }}」：{{ conflict.reason }}
+              </li>
+            </ul>
+            <p v-if="adjustError" class="meal-search-error">{{ adjustError }}</p>
+            <form class="meal-area-search" @submit.prevent>
+              <input v-model="adjustQuery" type="search" placeholder="搜索景点名称" />
+            </form>
+            <div class="adjust-groups">
+              <section v-for="group in adjustGroups" :key="group.key" class="adjust-group">
+                <h4>{{ group.label }}</h4>
+                <div class="adjust-rows">
+                  <article v-for="option in group.items" :key="option.poi_id" class="adjust-row" :class="{ closed: !option.selectable }">
+                    <div class="adjust-main">
+                      <strong>{{ option.name }}</strong>
+                      <small>
+                        {{ option.category }} · 约 {{ option.visit_minutes }} 分钟
+                        <template v-if="option.current_day && option.current_day !== adjustDayIndex + 1"> · 当前在第 {{ option.current_day }} 天</template>
+                        <template v-if="option.reason"> · {{ option.reason }}</template>
+                      </small>
+                    </div>
+                    <div class="adjust-actions">
+                      <template v-if="!option.selectable">
+                        <span class="adjust-badge">不可选</span>
+                        <button v-if="draftPinDay(option.poi_id) !== null" type="button" @click="togglePin(option.poi_id, adjustDayIndex)">取消指定</button>
+                      </template>
+                      <template v-else-if="isDraftExcluded(option.poi_id)">
+                        <button type="button" @click="toggleExclude(option.poi_id)">恢复</button>
+                      </template>
+                      <template v-else-if="draftPinDay(option.poi_id) === adjustDayIndex + 1">
+                        <span class="adjust-badge pinned">已指定到本日</span>
+                        <button type="button" @click="togglePin(option.poi_id, adjustDayIndex)">取消指定</button>
+                      </template>
+                      <template v-else-if="draftPinDay(option.poi_id) !== null">
+                        <span class="adjust-badge">已指定第 {{ draftPinDay(option.poi_id) }} 天</span>
+                        <button type="button" @click="togglePin(option.poi_id, adjustDayIndex)">移到这天</button>
+                      </template>
+                      <template v-else-if="option.current_day === adjustDayIndex + 1">
+                        <button type="button" @click="toggleExclude(option.poi_id)">排除</button>
+                      </template>
+                      <template v-else>
+                        <button type="button" @click="togglePin(option.poi_id, adjustDayIndex)">加入这天</button>
+                      </template>
+                    </div>
+                  </article>
+                </div>
+              </section>
+              <p v-if="adjustGroups.length === 0" class="meal-modal-state">没有匹配的景点</p>
+            </div>
+          </template>
+
+          <p class="meal-modal-note">指定/排除只作为约束，应用时整趟重排并生成新版本；加入未安排景点可能挤掉当天已有景点。</p>
+          <footer class="adjust-footer">
+            <span>待应用：{{ draftSummary || '无变化' }}</span>
+            <button type="button" @click="closeAdjust">关闭</button>
+          </footer>
+        </div>
+      </div>
+
     </main>
   </div>
 </template>

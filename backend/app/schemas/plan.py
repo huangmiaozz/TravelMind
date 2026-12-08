@@ -6,10 +6,10 @@
 无法解释。
 """
 
-from datetime import date, datetime
+from datetime import date, datetime, time
 from typing import Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.planners.models import TripStatus
 from app.schemas.planner import PlannerPlanRequest, TripPlanResponse
@@ -26,6 +26,52 @@ class PlanCreateRequest(PlannerPlanRequest):
     hotel_budget_per_room_night: float | None = Field(default=None, ge=0)
     rooms: int | None = Field(default=None, ge=1)
     nights: int | None = Field(default=None, ge=0)
+    # 指定某天必须包含的景点（1 基天数 -> poi_id 列表）；空列表在入口被剔除。
+    pinned_by_day: dict[int, list[int]] = Field(default_factory=dict)
+    excluded_poi_ids: list[int] = Field(default_factory=list)
+    # 调整所基于的版本；只用于稳定偏好和追溯，不改变条件来源。
+    base_plan_id: int | None = Field(default=None, ge=1)
+
+    @field_validator("pinned_by_day")
+    @classmethod
+    def _clean_pins(
+        cls, value: dict[int, list[int]]
+    ) -> dict[int, list[int]]:
+        cleaned: dict[int, list[int]] = {}
+        for day, poi_ids in value.items():
+            if day < 1:
+                raise ValueError("pinned day must be >= 1")
+            unique = list(dict.fromkeys(poi_ids))
+            if any(poi_id < 1 for poi_id in unique):
+                raise ValueError("pinned poi ids must be >= 1")
+            if unique:
+                cleaned[day] = unique
+        return cleaned
+
+    @field_validator("excluded_poi_ids")
+    @classmethod
+    def _clean_excluded(cls, value: list[int]) -> list[int]:
+        unique = list(dict.fromkeys(value))
+        if any(poi_id < 1 for poi_id in unique):
+            raise ValueError("excluded poi ids must be >= 1")
+        return unique
+
+    @model_validator(mode="after")
+    def _validate_pins(self) -> "PlanCreateRequest":
+        all_pinned: list[int] = []
+        for day, poi_ids in self.pinned_by_day.items():
+            if day > self.days:
+                raise ValueError("pinned day is outside the trip")
+            if len(poi_ids) > self.max_daily_items:
+                raise ValueError(
+                    "pinned pois per day exceed max_daily_items"
+                )
+            all_pinned.extend(poi_ids)
+        if len(all_pinned) != len(set(all_pinned)):
+            raise ValueError("a poi cannot be pinned to more than one day")
+        if set(all_pinned) & set(self.excluded_poi_ids):
+            raise ValueError("a poi cannot be pinned and excluded")
+        return self
 
     @model_validator(mode="after")
     def _validate_nights(self) -> "PlanCreateRequest":
@@ -171,3 +217,30 @@ class PlanSelections(BaseModel):
 
     meals: list[MealSelection] = Field(default_factory=list)
     stay: StaySelection | None = None
+
+
+class PoiOption(BaseModel):
+    """按天可调整的景点；status=closed 表示确定性冲突。"""
+
+    poi_id: int
+    name: str
+    category: str
+    visit_minutes: int
+    ticket_price: float | None = None
+    ticket_status: str = "unknown"
+    current_day: int | None = None
+    pinned_day: int | None = None
+    excluded: bool = False
+    selectable: bool = True
+    status: str = "available"
+    reason_code: str | None = None
+    reason: str | None = None
+
+
+class PoiOptionList(BaseModel):
+    day_index: int
+    date: date
+    daily_start: time
+    daily_end: time
+    max_daily_items: int
+    items: list[PoiOption]

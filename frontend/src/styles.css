@@ -264,7 +264,7 @@ h3 { font-size: 17px; }
 .day-meta { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 14px; color: var(--muted); font-size: 11px; }
 .day-body { display: grid; grid-template-columns: minmax(0, .85fr) minmax(0, 1.15fr); gap: 0; align-items: start; }
 .day-map { position: relative; min-width: 0; min-height: 0; overflow: hidden; border-right: 1px solid var(--soft-line); background: oklch(0.10 0.02 220); }
-.day-map img { display: block; width: 100%; height: 320px; object-fit: cover; }
+.day-map img { display: block; width: 100%; height: 320px; object-fit: contain; }
 .map-fallback { display: grid; place-items: center; min-height: 250px; padding: 24px; color: var(--muted); font-size: 12px; text-align: center; }
 .day-items { display: grid; align-content: start; gap: 0; margin: 0; padding: 8px 22px 14px; list-style: none; }
 .item-row { display: grid; grid-template-columns: 34px minmax(0, 1fr) auto; gap: 12px; align-items: center; padding: 15px 0; border-bottom: 1px solid var(--soft-line); }
@@ -329,3 +329,33 @@ h3 { font-size: 17px; }
 .version-actions button:hover { border-color: var(--accent); }
 .version-actions .version-delete { color: oklch(0.76 0.12 35); }
 @media (max-width: 620px) { .version-row { grid-template-columns: 1fr; gap: 8px; }.version-actions { justify-content: flex-end; } }
+
+/* 指定景点调整：按天选择、草稿条与冲突提示 */
+.day-adjust { padding: 4px 9px; border: 1px solid oklch(0.78 0.15 72 / .45); border-radius: 999px; color: var(--accent); background: transparent; font-size: 10px; letter-spacing: .04em; }
+.day-adjust:hover { background: oklch(0.78 0.15 72 / .12); }
+.draft-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px; margin: 0 0 22px; padding: 14px 18px; border: 1px solid oklch(0.78 0.15 72 / .45); border-radius: 10px; background: oklch(0.78 0.15 72 / .07); }
+.draft-main { display: grid; gap: 3px; min-width: 0; }
+.draft-main strong { color: var(--accent); font-size: 12px; letter-spacing: .04em; }
+.draft-main span { color: var(--ink); font-size: 12px; }
+.draft-main small { color: var(--muted); font-size: 10px; line-height: 1.5; }
+.draft-actions { display: flex; gap: 8px; align-items: center; }
+.draft-actions .draft-apply { width: auto; margin: 0; padding: 8px 14px; font-size: 11px; }
+.draft-actions button:not(.draft-apply) { padding: 8px 12px; border: 1px solid var(--soft-line); border-radius: 6px; color: var(--muted); background: transparent; font-size: 11px; }
+.adjust-modal { display: flex; flex-direction: column; max-height: 88vh; }
+.adjust-groups { display: grid; gap: 16px; overflow-y: auto; padding: 4px 2px 8px; }
+.adjust-group h4 { margin: 0 0 8px; color: var(--muted); font-size: 10px; letter-spacing: .12em; }
+.adjust-rows { display: grid; gap: 6px; }
+.adjust-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border: 1px solid var(--soft-line); border-radius: 8px; }
+.adjust-row.closed { opacity: .55; }
+.adjust-main { display: grid; gap: 3px; min-width: 0; }
+.adjust-main strong { font-size: 12px; }
+.adjust-main small { color: var(--muted); font-size: 10px; line-height: 1.45; }
+.adjust-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 6px; }
+.adjust-actions button { padding: 5px 9px; border: 1px solid var(--soft-line); border-radius: 5px; color: var(--ink); background: transparent; font-size: 10px; }
+.adjust-actions button:hover { border-color: var(--accent); }
+.adjust-badge { padding: 2px 6px; border-radius: 4px; color: var(--muted); background: oklch(0.25 0.03 220 / .6); font-size: 9px; }
+.adjust-badge.pinned { color: var(--bg-deep); background: var(--accent); }
+.conflict-list { display: grid; gap: 6px; margin: 0 0 12px; padding: 10px 14px 10px 28px; border: 1px solid oklch(0.7 0.16 30 / .5); border-radius: 8px; background: oklch(0.68 0.16 30 / .08); color: oklch(0.82 0.1 35); font-size: 11px; line-height: 1.5; }
+.adjust-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex: 0 0 auto; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--soft-line); color: var(--muted); font-size: 10px; }
+.adjust-footer button { padding: 6px 12px; border: 1px solid var(--soft-line); border-radius: 6px; color: var(--ink); background: transparent; font-size: 10px; }
+@media (max-width: 620px) { .draft-bar { flex-direction: column; align-items: stretch; }.draft-actions { justify-content: flex-end; }.adjust-row { align-items: flex-start; flex-direction: column; }.adjust-actions { width: 100%; justify-content: flex-end; } }

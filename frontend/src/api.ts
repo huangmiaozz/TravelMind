@@ -214,7 +214,14 @@ export interface PlanDetail {
   notes: string[]
   source: string
   data_snapshot: Record<string, unknown>
+  request_snapshot: PlanRequestSnapshot
   costs: CostBreakdown | null
+}
+
+export type PlanRequestSnapshot = Partial<PlanRequest> & {
+  rooms?: number | null
+  nights?: number | null
+  [key: string]: unknown
 }
 
 export interface PlanRequest {
@@ -231,9 +238,59 @@ export interface PlanRequest {
   daily_end: string
   max_daily_items: number
   avoid_tight_schedule: boolean
-  max_walk_km: number
+  max_walk_km: number | null
   meal_budget_per_person_day?: number
   hotel_budget_per_room_night?: number
+  rooms?: number | null
+  nights?: number | null
+  pinned_by_day?: Record<number, number[]>
+  excluded_poi_ids?: number[]
+  base_plan_id?: number | null
+}
+
+export interface PinConflict {
+  day_index: number
+  poi_id: number
+  poi_name: string
+  reason_code: string
+  reason: string
+}
+
+export interface PoiOption {
+  poi_id: number
+  name: string
+  category: string
+  visit_minutes: number
+  ticket_price: number | null
+  ticket_status: string
+  current_day: number | null
+  pinned_day: number | null
+  excluded: boolean
+  selectable: boolean
+  status: 'in_plan' | 'available' | 'closed' | 'excluded'
+  reason_code: string | null
+  reason: string | null
+}
+
+export interface PoiOptionList {
+  day_index: number
+  date: string
+  daily_start: string
+  daily_end: string
+  max_daily_items: number
+  items: PoiOption[]
+}
+
+export class ApiError extends Error {
+  detail: unknown
+  conflicts: PinConflict[]
+
+  constructor(message: string, detail: unknown, conflicts: PinConflict[] = []) {
+    super(message)
+    this.name = 'ApiError'
+    this.detail = detail
+    this.conflicts = conflicts
+  }
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -245,14 +302,27 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     },
   })
   if (!response.ok) {
-    let detail = `请求失败（HTTP ${response.status}）`
+    let detail: unknown = null
+    let message = `请求失败（HTTP ${response.status}）`
     try {
       const body = await response.json()
-      detail = typeof body.detail === 'string' ? body.detail : detail
+      detail = body?.detail ?? null
+      if (typeof detail === 'string') {
+        message = detail
+      } else if (Array.isArray(detail)) {
+        message = '请求参数不合法'
+      } else if (detail && typeof detail === 'object') {
+        const value = detail as { message?: unknown }
+        if (typeof value.message === 'string') message = value.message
+      }
     } catch {
       // 保留默认错误信息
     }
-    throw new Error(detail)
+    const conflicts =
+      detail && typeof detail === 'object' && !Array.isArray(detail)
+        ? ((detail as { conflicts?: PinConflict[] }).conflicts ?? [])
+        : []
+    throw new ApiError(message, detail, conflicts)
   }
   if (response.status === 204) return undefined as T
   return response.json() as Promise<T>
@@ -297,15 +367,23 @@ export function recalculatePlanCosts(planId: number): Promise<PlanDetail> {
 export function savePlanSelections(
   planId: number,
   selections: PlanSelections,
-): Promise<PlanSelections> {
+): Promise<PlanDetail> {
   return request(`/plans/${planId}/selections`, {
     method: 'PUT',
     body: JSON.stringify(selections),
   })
 }
 
+export function getPoiOptions(
+  planId: number,
+  dayIndex: number,
+): Promise<PoiOptionList> {
+  return request(`/plans/${planId}/days/${dayIndex}/poi-options`)
+}
+
 export function planMapUrl(planId: number, dayIndex: number): string {
-  return `${API_BASE}/plans/${planId}/days/${dayIndex}/map`
+  // 静态图允许浏览器缓存 24h；渲染逻辑变化时递增 v，避免旧图继续显示。
+  return `${API_BASE}/plans/${planId}/days/${dayIndex}/map?v=3`
 }
 
 export function mealAreas(

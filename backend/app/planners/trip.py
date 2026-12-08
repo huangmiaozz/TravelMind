@@ -10,12 +10,15 @@
 只会在整趟结果上体现为 ``over_budget`` 和负的 ``budget_difference``。
 """
 
+from collections.abc import Iterable
 from dataclasses import replace
 from datetime import date, timedelta
 
-from app.planners.generator import generate_day_plan
+from app.planners.generator import day_fit_reason, generate_day_plan
 from app.planners.models import (
     DayPlan,
+    PIN_REASON_TEXT,
+    PinConflict,
     PlanningCandidate,
     PlanningPreferences,
     PlanningWeather,
@@ -25,6 +28,26 @@ from app.planners.routing import RouteProvider
 
 # 单次请求允许的最大旅行天数，避免一次请求排出不合理的超长行程。
 MAX_TRIP_DAYS = 30
+
+
+def _pin_conflict(
+    day_index: int,
+    poi_id: int,
+    candidate: PlanningCandidate | None,
+    travel_date: date,
+    preferences: PlanningPreferences,
+) -> PinConflict:
+    if candidate is None:
+        code = "not_in_city"
+    else:
+        code = day_fit_reason(candidate, travel_date, preferences) or "no_room"
+    return PinConflict(
+        day_index=day_index,
+        poi_id=poi_id,
+        poi_name=candidate.name if candidate is not None else f"POI {poi_id}",
+        reason_code=code,
+        reason=PIN_REASON_TEXT.get(code, code),
+    )
 
 
 def plan_trip(
@@ -38,6 +61,10 @@ def plan_trip(
     route_provider: RouteProvider | None = None,
     city: str | None = None,
     transport_preference: str = "auto",
+    pinned_by_day: dict[int, list[int]] | None = None,
+    excluded_poi_ids: Iterable[int] | None = None,
+    previous_day_by_poi: dict[int, int] | None = None,
+    stability_bonus: float = 0.04,
 ) -> TripPlan:
     """生成连续 ``days`` 天的行程。
 
@@ -60,16 +87,45 @@ def plan_trip(
     )
     day_preferences = replace(preferences, budget_total=daily_reference_budget)
 
+    # 只保留有效天数内的非空指定；后续所有天数都基于这份规范化结果。
+    pins = {
+        day: list(dict.fromkeys(poi_ids))
+        for day, poi_ids in (pinned_by_day or {}).items()
+        if 1 <= day <= days and poi_ids
+    }
+    excluded = set(excluded_poi_ids or ())
+    candidates_by_id = {candidate.poi_id: candidate for candidate in candidates}
+    active_candidates = [
+        candidate for candidate in candidates if candidate.poi_id not in excluded
+    ]
+    previous = previous_day_by_poi or {}
+    conflicts: list[PinConflict] = []
+
     scheduled: set[int] = set()
     day_plans: list[DayPlan] = []
 
     for offset in range(days):
         travel_date = start_date + timedelta(days=offset)
+        day_index = offset + 1
+        pinned_today = pins.get(day_index, [])
+        # 后面日期指定的景点先预留，不能被更早的日期按评分抢走。
+        future_pins = {
+            poi_id
+            for future_day, poi_ids in pins.items()
+            if future_day > day_index
+            for poi_id in poi_ids
+        }
         remaining = [
             candidate
-            for candidate in candidates
+            for candidate in active_candidates
             if candidate.poi_id not in scheduled
+            and candidate.poi_id not in future_pins
         ]
+        preferred_today = {
+            poi_id
+            for poi_id, pinned_day in previous.items()
+            if pinned_day == day_index
+        }
         day_plan = generate_day_plan(
             travel_date,
             remaining,
@@ -79,8 +135,24 @@ def plan_trip(
             route_provider=route_provider,
             city=city,
             transport_preference=transport_preference,
+            pinned_poi_ids=set(pinned_today),
+            preferred_poi_ids=preferred_today,
+            stability_bonus=stability_bonus if previous else 0.0,
         )
-        scheduled.update(item.poi_id for item in day_plan.items)
+        placed = {item.poi_id for item in day_plan.items}
+        for poi_id in pinned_today:
+            if poi_id in placed:
+                continue
+            conflicts.append(
+                _pin_conflict(
+                    day_index,
+                    poi_id,
+                    candidates_by_id.get(poi_id),
+                    travel_date,
+                    day_preferences,
+                )
+            )
+        scheduled.update(placed)
         day_plans.append(day_plan)
 
     total_cost = sum(day_plan.estimated_cost for day_plan in day_plans)
@@ -107,4 +179,7 @@ def plan_trip(
         budget_total=preferences.budget_total,
         status=status,
         weather_known=weather_known,
+        pin_conflicts=tuple(
+            sorted(conflicts, key=lambda item: (item.day_index, item.poi_id))
+        ),
     )

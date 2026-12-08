@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from datetime import date
 
 import pytest
 from fastapi.testclient import TestClient
@@ -10,7 +11,8 @@ from app.db.base import Base
 from app.db.session import get_db
 from app.main import app
 from app.models.trip import PlanVersion, Trip
-from app.planners.models import PlanningCandidate
+from app.planners.models import OpeningWindow, PlanningCandidate
+from app.planners.opening_filter import weekday_key
 from app.services.amap import RouteLeg, WeatherDay
 from app.services.planning_services import get_planning_provider
 from app.services.static_map import StaticMapError
@@ -44,7 +46,13 @@ def client(db):
     app.dependency_overrides.pop(get_db, None)
 
 
-def _candidate(poi_id: int, name: str, cost: float) -> PlanningCandidate:
+def _candidate(
+    poi_id: int,
+    name: str,
+    cost: float,
+    *,
+    windows: tuple[OpeningWindow, ...] = (),
+) -> PlanningCandidate:
     return PlanningCandidate(
         poi_id=poi_id,
         name=name,
@@ -53,6 +61,7 @@ def _candidate(poi_id: int, name: str, cost: float) -> PlanningCandidate:
         estimated_cost=cost,
         visit_minutes=60,
         confidence=0.9,
+        opening_windows=windows,
     )
 
 
@@ -233,7 +242,12 @@ def test_plan_selections_are_persisted_per_version(client, monkeypatch) -> None:
         f"/api/v1/plans/{plan['plan_id']}/selections", json=payload
     )
     assert saved.status_code == 200, saved.text
-    assert saved.json() == payload
+    # 保存选择已改为同一事务内重算费用，返回完整方案。
+    body = saved.json()
+    assert body["plan_id"] == plan["plan_id"]
+    assert body["costs"]["meals_amount"] == 312
+    assert body["costs"]["updated_at"]
+    assert body["total_estimated_cost"] == body["costs"]["total_estimated"]
 
     loaded = client.get(f"/api/v1/plans/{plan['plan_id']}/selections")
     assert loaded.json() == payload
@@ -517,3 +531,164 @@ def test_plan_day_map_returns_png_and_degrades_on_failure(
     plans_api._MAP_CACHE.clear()
     failed = client.get(f"/api/v1/plans/{plan['plan_id']}/days/1/map")
     assert failed.status_code == 502
+
+
+def test_pinned_by_day_generates_new_version_and_keeps_old(
+    client, monkeypatch
+) -> None:
+    trip = _create_trip(client, monkeypatch)
+    candidates = [
+        _candidate(1, "景点一", 0),
+        _candidate(2, "景点二", 0),
+        _candidate(3, "景点三", 0),
+    ]
+    monkeypatch.setattr(
+        "app.api.v1.planner.candidates_for_city", lambda db, city: candidates
+    )
+
+    first = client.post(
+        f"/api/v1/trips/{trip['id']}/plans", json=_plan_payload()
+    )
+    assert first.status_code == 201, first.text
+    first_body = first.json()
+
+    second = client.post(
+        f"/api/v1/trips/{trip['id']}/plans",
+        json=_plan_payload(
+            pinned_by_day={"1": [2]},
+            base_plan_id=first_body["plan_id"],
+        ),
+    )
+    assert second.status_code == 201, second.text
+    second_body = second.json()
+
+    assert second_body["version_no"] == 2
+    assert [item["poi_id"] for item in second_body["days"][0]["items"]] == [2]
+    all_ids = [
+        item["poi_id"]
+        for day in second_body["days"]
+        for item in day["items"]
+    ]
+    assert all_ids.count(2) == 1
+    assert second_body["request_snapshot"]["pinned_by_day"] == {"1": [2]}
+    assert second_body["request_snapshot"]["base_plan_id"] == first_body["plan_id"]
+    assert any("已按指定重排" in note for note in second_body["notes"])
+
+    old = client.get(f"/api/v1/plans/{first_body['plan_id']}")
+    assert [item["poi_id"] for item in old.json()["days"][0]["items"]] == [1]
+
+
+def test_pin_conflict_returns_409_and_creates_no_version(
+    client, monkeypatch
+) -> None:
+    trip = _create_trip(client, monkeypatch)
+    closed_day = date(2026, 11, 2)
+    candidates = [
+        _candidate(1, "景点一", 0),
+        _candidate(
+            2,
+            "周一闭馆",
+            0,
+            windows=(
+                OpeningWindow(
+                    day_of_week=weekday_key(closed_day), is_closed=True
+                ),
+            ),
+        ),
+    ]
+    monkeypatch.setattr(
+        "app.api.v1.planner.candidates_for_city", lambda db, city: candidates
+    )
+
+    response = client.post(
+        f"/api/v1/trips/{trip['id']}/plans",
+        json=_plan_payload(pinned_by_day={"1": [2]}),
+    )
+
+    assert response.status_code == 409
+    detail = response.json()["detail"]
+    assert detail["conflicts"][0]["reason_code"] == "closed_on_date"
+    assert detail["conflicts"][0]["day_index"] == 1
+    listing = client.get(f"/api/v1/trips/{trip['id']}/plans")
+    assert listing.json()["total"] == 0
+
+
+def test_base_plan_conditions_must_match(client, monkeypatch) -> None:
+    trip = _create_trip(client, monkeypatch)
+    monkeypatch.setattr(
+        "app.api.v1.planner.candidates_for_city",
+        lambda db, city: [
+            _candidate(1, "景点一", 0),
+            _candidate(2, "景点二", 0),
+        ],
+    )
+    first = client.post(
+        f"/api/v1/trips/{trip['id']}/plans", json=_plan_payload()
+    ).json()
+
+    response = client.post(
+        f"/api/v1/trips/{trip['id']}/plans",
+        json=_plan_payload(days=3, base_plan_id=first["plan_id"]),
+    )
+
+    assert response.status_code == 409
+
+
+def test_poi_options_marks_in_plan_and_closed(client, monkeypatch) -> None:
+    trip = _create_trip(client, monkeypatch)
+    closed_day = date(2026, 11, 2)
+    candidates = [
+        _candidate(1, "景点一", 0),
+        _candidate(
+            2,
+            "周一闭馆",
+            0,
+            windows=(
+                OpeningWindow(
+                    day_of_week=weekday_key(closed_day), is_closed=True
+                ),
+            ),
+        ),
+    ]
+    monkeypatch.setattr(
+        "app.api.v1.planner.candidates_for_city", lambda db, city: candidates
+    )
+    monkeypatch.setattr(
+        "app.api.v1.plans.candidates_for_city", lambda db, city: candidates
+    )
+    plan = client.post(
+        f"/api/v1/trips/{trip['id']}/plans", json=_plan_payload()
+    ).json()
+
+    response = client.get(
+        f"/api/v1/plans/{plan['plan_id']}/days/1/poi-options"
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    by_id = {item["poi_id"]: item for item in body["items"]}
+    assert by_id[1]["status"] == "in_plan"
+    assert by_id[1]["selectable"] is True
+    assert by_id[2]["status"] == "closed"
+    assert by_id[2]["selectable"] is False
+    assert by_id[2]["reason_code"] == "closed_on_date"
+
+
+def test_pin_validation_rejects_overlap_and_duplicates(
+    client, monkeypatch
+) -> None:
+    trip = _create_trip(client, monkeypatch)
+
+    overlap = client.post(
+        f"/api/v1/trips/{trip['id']}/plans",
+        json=_plan_payload(
+            pinned_by_day={"1": [1]}, excluded_poi_ids=[1]
+        ),
+    )
+    assert overlap.status_code == 422
+
+    duplicate = client.post(
+        f"/api/v1/trips/{trip['id']}/plans",
+        json=_plan_payload(pinned_by_day={"1": [1], "2": [1]}),
+    )
+    assert duplicate.status_code == 422

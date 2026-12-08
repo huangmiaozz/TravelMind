@@ -18,31 +18,59 @@ from app.core.config import settings
 STATIC_MAP_URL = "https://restapi.amap.com/v3/staticmap"
 MAP_WIDTH = 750
 MAP_HEIGHT = 420
+MAP_PADDING = 60
+MIN_ZOOM = 3
+MAX_ZOOM = 16
 MARKER_COLOR = "#E8A33D"
 INK_COLOR = "#0D1820"
+# 高德静态图的 zoom 按 512px 世界瓦片计算，不是 Google/OSM 的 256px。
+# 实测：zoom=16 时 0.002° 经度差约 186px；按 256 算只有 93px。
+# 底图与绘制必须使用同一个 tile 尺寸，否则多点图上所有标记会向中心收缩。
+WORLD_TILE_SIZE = 512
 
 
 class StaticMapError(RuntimeError):
     pass
 
 
+def _world_point(lon: float, lat: float) -> tuple[float, float]:
+    """把经纬度映射到 0..1 的 Web Mercator 世界坐标。"""
+    x = (lon + 180.0) / 360.0
+    sin_lat = math.sin(math.radians(lat))
+    y = 0.5 - math.log((1 + sin_lat) / (1 - sin_lat)) / (4 * math.pi)
+    return x, y
+
+
+def _world_center(points: list[tuple[float, float]]) -> tuple[float, float]:
+    """在投影平面上取包围盒中心，避免远距离时纬度均值导致偏移。"""
+    projected = [_world_point(lon, lat) for lon, lat in points]
+    center_x = (max(x for x, _ in projected) + min(x for x, _ in projected)) / 2
+    center_y = (max(y for _, y in projected) + min(y for _, y in projected)) / 2
+    center_lon = center_x * 360.0 - 180.0
+    center_lat = math.degrees(
+        math.atan(math.sinh(math.pi - 2 * math.pi * center_y))
+    )
+    return center_lon, center_lat
+
+
 def _fit_zoom(
     points: list[tuple[float, float]], width: int, height: int
 ) -> int:
+    """按 Web Mercator 实际像素跨度选整数缩放级别，必要时一直缩小到全国。"""
     if len(points) <= 1:
         return 14
-    lons = [point[0] for point in points]
-    lats = [point[1] for point in points]
-    lon_span = max(lons) - min(lons)
-    lat_span = max(lats) - min(lats)
-    mean_lat = math.radians((max(lats) + min(lats)) / 2)
-    for zoom in range(16, 9, -1):
-        pixels_per_degree = 256 * (2**zoom) / 360
-        span_x = lon_span * pixels_per_degree
-        span_y = lat_span * pixels_per_degree / max(0.2, math.cos(mean_lat))
-        if span_x <= width - 120 and span_y <= height - 120:
+
+    projected = [_world_point(lon, lat) for lon, lat in points]
+    span_x = max(x for x, _ in projected) - min(x for x, _ in projected)
+    span_y = max(y for _, y in projected) - min(y for _, y in projected)
+    available_width = max(1, width - 2 * MAP_PADDING)
+    available_height = max(1, height - 2 * MAP_PADDING)
+
+    for zoom in range(MAX_ZOOM, MIN_ZOOM - 1, -1):
+        world = WORLD_TILE_SIZE * (2**zoom)
+        if span_x * world <= available_width and span_y * world <= available_height:
             return zoom
-    return 10
+    return MIN_ZOOM
 
 
 def build_static_map_params(
@@ -56,10 +84,7 @@ def build_static_map_params(
     if not points:
         raise StaticMapError("no points for static map")
 
-    lons = [point[0] for point in points]
-    lats = [point[1] for point in points]
-    center_lon = (max(lons) + min(lons)) / 2
-    center_lat = (max(lats) + min(lats)) / 2
+    center_lon, center_lat = _world_center(points)
     width, height = (int(value) for value in size.split("*"))
     return [
         ("key", key),
@@ -79,7 +104,7 @@ def _project(
     width: int,
     height: int,
 ) -> tuple[float, float]:
-    world = 256 * (2**zoom)
+    world = WORLD_TILE_SIZE * (2**zoom)
     x = (lon + 180.0) / 360.0 * world
     sin_lat = math.sin(math.radians(lat))
     y = (0.5 - math.log((1 + sin_lat) / (1 - sin_lat)) / (4 * math.pi)) * world
@@ -200,9 +225,7 @@ def _mock_map(
     draw.line((width * 0.2, 0, width * 0.55, height), fill="#c7d8cf", width=6)
     draw.text((18, 16), "MOCK MAP · 未调用高德", fill="#5f7469", font=_font(13))
 
-    lons = [point[0] for point in points]
-    lats = [point[1] for point in points]
-    center = ((max(lons) + min(lons)) / 2, (max(lats) + min(lats)) / 2)
+    center = _world_center(points)
     fitted_zoom = zoom if zoom is not None else _fit_zoom(points, width, height)
 
     output = io.BytesIO()
